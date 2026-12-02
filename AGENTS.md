@@ -91,6 +91,10 @@ for that account class. Custom enterprise hosts, token exchanges, and
 credential fallbacks are out of scope; if the token is rejected, stop and
 record the blocker instead of widening auth access.
 
+Antigravity is **temporarily disabled**: its adapter is not registered in
+`ADAPTERS` (`src/index.ts`), so it makes no requests and has no tab. The code
+and unit tests remain; re-add `antigravityAdapter` to restore it.
+
 Antigravity (`antigravity`) reads shared subscription quota groups via
 allowlisted read-only POST (`createQuotaPostJson`) to
 `https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`

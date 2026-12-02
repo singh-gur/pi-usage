@@ -659,7 +659,7 @@ const ALL_CONFIGURED = {
   antigravity: true,
 };
 
-test("extension: nine providers render independently without conflation", async () => {
+test("extension: eight providers render independently without conflation (Antigravity disabled)", async () => {
   const harness = setupExtension();
   installFetch(EIGHT_PROVIDER_BODIES, harness.fetchCalls);
   const { ctx, handles } = makeCtx({
@@ -725,11 +725,9 @@ test("extension: nine providers render independently without conflation", async 
   assert.ok(lines.includes("Claude subscription allowance"));
   assert.ok(/5-hour/.test(lines) && /58% left/.test(lines));
 
-  handles[0]!.component.handleInput("\x1b[C"); // Antigravity
+  handles[0]!.component.handleInput("\x1b[C"); // Antigravity is disabled: no tab
   lines = handles[0]!.component.render(100).join("\n");
-  assert.ok(lines.includes("[Antigravity]"));
-  assert.ok(lines.includes("Antigravity subscription allowance"));
-  assert.ok(/Gemini · 5-hour/.test(lines) && /72% left/.test(lines));
+  assert.ok(!lines.includes("[Antigravity]"));
 
   // Grok: identity ran before billing and carried the verified user id.
   const grokCalls = harness.fetchCalls.filter((c) => c.url.includes("cli-chat-proxy.grok.com"));
@@ -761,19 +759,14 @@ test("extension: nine providers render independently without conflation", async 
   assert.equal(anthropicCall!.headers.authorization, "Bearer sk-ant-oauth");
   assert.equal(anthropicCall!.headers["anthropic-beta"], "oauth-2025-04-20");
 
-  // Antigravity request posted to the quota summary RPC with the parsed OAuth token.
-  const antigravityCall = harness.fetchCalls.find(
-    (c) => c.url === "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-  );
-  assert.ok(antigravityCall, "antigravity quota request issued");
-  assert.equal(antigravityCall!.headers.authorization, "Bearer ya29.ag-token");
-  assert.equal(antigravityCall!.headers["content-type"], "application/json");
+  // Antigravity is disabled: configured credentials never trigger a request.
+  assert.ok(!harness.fetchCalls.some((c) => c.url.includes("cloudcode-pa.googleapis.com")), "no antigravity request");
 
   handles[0]!.done(undefined);
   await handlerPromise;
 });
 
-test("extension: antigravity OAuth routing through an undeclared origin is refused", async () => {
+test("extension: antigravity OAuth routing through an undeclared origin is refused", { skip: "Antigravity provider temporarily disabled" }, async () => {
   const harness = setupExtension();
   installFetch({ "daily-cloudcode-pa.googleapis.com": () => new Response("{}", { status: 200 }) }, harness.fetchCalls);
   const { ctx, handles } = makeCtx({
