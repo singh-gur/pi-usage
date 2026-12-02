@@ -2,11 +2,12 @@
  * Cross-process coordination for quota refreshes (multiple running Pi
  * instances sharing one provider account).
  *
- * Shares only timing/backoff state: per provider + account, the last
- * successful refresh time and the failure backoff most recently negotiated.
- * No usage data is ever persisted and file names/keys carry only a
- * persistent-salted credential fingerprint hash, so the in-memory cache and
- * its account-boundary invariants are unchanged.
+ * Shares per provider + account: the last successful refresh time, the
+ * failure backoff most recently negotiated, and the last successful usage
+ * snapshot (quota windows and reset inventory) so a refused instance can show
+ * current data without its own request. Credentials are never persisted;
+ * file names carry only a persistent-salted credential fingerprint hash, and
+ * snapshots are strictly re-validated on read.
  *
  * Each account has its own state file plus an advisory lock file in
  * `pi-usage-state/`. The lock (exclusive create, staleness-checked so a
@@ -20,6 +21,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { ProviderUsage, QuotaValue, QuotaWindow, ResetAvailability, ResetOffer } from "./types.ts";
 
 const SALT_FILENAME = "pi-usage-salt";
 const STATE_DIRNAME = "pi-usage-state";
@@ -36,6 +38,8 @@ export interface SharedView {
   lastRefreshAt?: number | undefined;
   backoffUntil?: number | undefined;
   failures?: number | undefined;
+  /** Last successful usage snapshot for this account. */
+  usage?: ProviderUsage | undefined;
 }
 
 /** Outcome reported by the monitor after the refresh completes or is refused. */
@@ -45,6 +49,8 @@ export interface SharedOutcome {
   /** Backoff expiry (epoch ms) when the refresh failed. */
   backoffUntil?: number;
   failures?: number;
+  /** Successful usage snapshot to share (with `lastRefreshAt`). */
+  usage?: ProviderUsage;
 }
 
 /**
@@ -107,7 +113,7 @@ export class FileSharedCoordination implements SharedCoordination {
     const token = randomBytes(16).toString("hex");
     const acquired = await this.acquireWithWait(lockPath, token);
     // Read only after the lock decision so a waiter sees the holder's outcome.
-    const view = await this.readView(statePath);
+    const view = await this.readView(statePath, providerId);
     if (!acquired) return { view, acquired: false, degraded: false, release: async () => {} };
 
     let released = false;
@@ -157,14 +163,19 @@ export class FileSharedCoordination implements SharedCoordination {
     return createHash("sha256").update(this.salt).update(apiKey).digest("hex");
   }
 
-  private async readView(statePath: string): Promise<SharedView> {
+  private async readView(statePath: string, providerId: string): Promise<SharedView> {
     try {
       const parsed: unknown = JSON.parse(await readFile(statePath, "utf8"));
       if (typeof parsed !== "object" || parsed === null) return {};
       const raw = parsed as Record<string, unknown>;
       const finite = (name: string): number | undefined =>
         typeof raw[name] === "number" && Number.isFinite(raw[name]) ? (raw[name] as number) : undefined;
-      return { lastRefreshAt: finite("lastRefreshAt"), backoffUntil: finite("backoffUntil"), failures: finite("failures") };
+      return {
+        lastRefreshAt: finite("lastRefreshAt"),
+        backoffUntil: finite("backoffUntil"),
+        failures: finite("failures"),
+        usage: parseSharedUsage(raw.usage, providerId),
+      };
     } catch {
       return {};
     }
@@ -172,10 +183,12 @@ export class FileSharedCoordination implements SharedCoordination {
 
   private async writeState(statePath: string, previous: SharedView, outcome: SharedOutcome): Promise<void> {
     const state = {
-      version: 1,
+      version: 2,
       lastRefreshAt: outcome.lastRefreshAt ?? previous.lastRefreshAt,
       backoffUntil: outcome.backoffUntil ?? 0,
       failures: outcome.failures ?? 0,
+      // A failure keeps the last good snapshot; errors are never shared.
+      usage: outcome.usage !== undefined ? shareableUsage(outcome.usage) : previous.usage,
     };
     const temporary = `${statePath}.${process.pid}.tmp`;
     try {
@@ -214,6 +227,86 @@ export class FileSharedCoordination implements SharedCoordination {
       // Pruning is housekeeping only.
     }
   }
+}
+
+/** Snapshot fields written to disk: explicit copy so nothing else leaks in. */
+function shareableUsage(usage: ProviderUsage): ProviderUsage {
+  return {
+    providerId: usage.providerId,
+    providerName: usage.providerName,
+    domainLabel: usage.domainLabel,
+    capturedAt: usage.capturedAt,
+    windows: usage.windows,
+    ...(usage.resets !== undefined ? { resets: usage.resets } : {}),
+    ...(usage.partialNotice !== undefined ? { partialNotice: usage.partialNotice } : {}),
+  };
+}
+
+type Fields = Record<string, unknown>;
+const isObject = (value: unknown): value is Fields => typeof value === "object" && value !== null && !Array.isArray(value);
+const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+/** Optional field check: absent, or present with the right type. */
+const optional = (raw: Fields, name: string, check: (value: unknown) => boolean) =>
+  raw[name] === undefined || check(raw[name]);
+const isString = (value: unknown): value is string => typeof value === "string";
+const isQuotaValue = (value: unknown): value is QuotaValue =>
+  isObject(value) && isNumber(value.value) && isString(value.unit);
+
+function parseWindow(raw: unknown): QuotaWindow | undefined {
+  if (!isObject(raw) || !isString(raw.label)) return undefined;
+  const ok = optional(raw, "durationSeconds", isNumber) && optional(raw, "usedPercent", isNumber)
+    && optional(raw, "used", isQuotaValue) && optional(raw, "limit", isQuotaValue)
+    && optional(raw, "remaining", isQuotaValue) && optional(raw, "resetsAt", isNumber)
+    && optional(raw, "resetCadence", isString) && optional(raw, "resetDate", isString)
+    && optional(raw, "status", isString);
+  if (!ok) return undefined;
+  const window: QuotaWindow = { label: raw.label };
+  for (const name of ["durationSeconds", "usedPercent", "used", "limit", "remaining", "resetsAt", "resetCadence", "resetDate", "status"] as const) {
+    if (raw[name] !== undefined) (window as unknown as Fields)[name] = raw[name];
+  }
+  return window;
+}
+
+function parseResets(raw: unknown): ResetAvailability | undefined {
+  if (!isObject(raw) || !Array.isArray(raw.offers)) return undefined;
+  if (!optional(raw, "availableCount", isNumber) || !optional(raw, "notice", isString)) return undefined;
+  const offers: ResetOffer[] = [];
+  for (const offer of raw.offers) {
+    if (!isObject(offer) || !isString(offer.id) || !isString(offer.label) || !optional(offer, "expiresAt", isNumber)) return undefined;
+    offers.push({ id: offer.id, label: offer.label, ...(isNumber(offer.expiresAt) ? { expiresAt: offer.expiresAt } : {}) });
+  }
+  return {
+    offers,
+    ...(isNumber(raw.availableCount) ? { availableCount: raw.availableCount } : {}),
+    ...(isString(raw.notice) ? { notice: raw.notice } : {}),
+  };
+}
+
+/** Strict re-validation of a persisted snapshot; anything malformed is dropped whole. */
+export function parseSharedUsage(raw: unknown, providerId: string): ProviderUsage | undefined {
+  if (!isObject(raw) || raw.providerId !== providerId || !isString(raw.providerName)
+    || !isString(raw.domainLabel) || !isNumber(raw.capturedAt) || !Array.isArray(raw.windows)
+    || !optional(raw, "partialNotice", isString)) return undefined;
+  const windows: QuotaWindow[] = [];
+  for (const entry of raw.windows) {
+    const window = parseWindow(entry);
+    if (window === undefined) return undefined;
+    windows.push(window);
+  }
+  let resets: ResetAvailability | undefined;
+  if (raw.resets !== undefined) {
+    resets = parseResets(raw.resets);
+    if (resets === undefined) return undefined;
+  }
+  return {
+    providerId,
+    providerName: raw.providerName,
+    domainLabel: raw.domainLabel,
+    capturedAt: raw.capturedAt,
+    windows,
+    ...(resets !== undefined ? { resets } : {}),
+    ...(isString(raw.partialNotice) ? { partialNotice: raw.partialNotice } : {}),
+  };
 }
 
 /**

@@ -12,6 +12,12 @@ const files = async (agentDir: string, suffix: string) =>
   (await readdir(stateDir(agentDir))).filter((name) => name.endsWith(suffix));
 /** Instance that refuses immediately instead of waiting for a busy slot. */
 const noWait = (agentDir: string) => new FileSharedCoordination(agentDir, { lockWaitMs: 0 });
+/** Read the shared view and free the slot again. */
+const peek = async (agentDir: string, providerId = "codex") => {
+  const claim = await noWait(agentDir).claim(providerId, SECRET);
+  await claim.release();
+  return claim.view;
+};
 
 test("coordination: outcomes are recorded and visible to other instances", async () => {
   const agentDir = await freshAgentDir();
@@ -37,7 +43,43 @@ test("coordination: outcomes are recorded and visible to other instances", async
   }
 });
 
-test("coordination: artifacts hold timing only, never credentials", async () => {
+test("coordination: usage snapshots are shared, kept across failures, and validated on read", async () => {
+  const agentDir = await freshAgentDir();
+  try {
+    const usage = {
+      providerId: "codex", providerName: "Codex", domainLabel: "plan", capturedAt: 1_000,
+      windows: [{ label: "5h", usedPercent: 40, resetsAt: 9_000, used: { value: 4, unit: "req" } }],
+      resets: { offers: [{ id: "offer-1", label: "Full reset", expiresAt: 20_000 }], availableCount: 1 },
+      error: { kind: "request" as const, message: "never shared" },
+    };
+    await (await noWait(agentDir).claim("codex", SECRET)).release({ lastRefreshAt: 1_000, usage });
+    const { error: _dropped, ...expected } = usage;
+    assert.deepEqual((await peek(agentDir)).usage, expected);
+
+    await (await noWait(agentDir).claim("codex", SECRET)).release({ backoffUntil: 5_000, failures: 1 });
+    assert.deepEqual((await peek(agentDir)).usage, expected, "failure keeps last snapshot");
+    assert.equal((await peek(agentDir, "kimi")).usage, undefined, "other provider sees nothing");
+
+    const [stateFile] = await files(agentDir, ".json");
+    const path = join(stateDir(agentDir), stateFile!);
+    const state = JSON.parse(await readFile(path, "utf8"));
+    for (const corrupt of [
+      { ...expected, providerId: "kimi" },
+      { ...expected, windows: [{ label: "5h", usedPercent: "40" }] },
+      { ...expected, resets: { offers: [{ id: 1, label: "x" }] } },
+      { ...expected, capturedAt: null },
+    ]) {
+      await writeFile(path, JSON.stringify({ ...state, usage: corrupt }));
+      const view = await peek(agentDir);
+      assert.equal(view.usage, undefined, "malformed snapshot is dropped whole");
+      assert.equal(view.lastRefreshAt, 1_000, "timing still readable");
+    }
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("coordination: artifacts never hold credentials", async () => {
   const agentDir = await freshAgentDir();
   try {
     const claim = await noWait(agentDir).claim("codex", SECRET);

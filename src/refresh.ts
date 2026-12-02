@@ -34,6 +34,7 @@ const BACKOFF_BASE_MS = 30_000;
 const BACKOFF_MAX_MS = 5 * 60_000;
 /** Auto triggers skip when another running instance refreshed this account within this window. */
 const SHARED_FRESH_MS = 60_000;
+const BACKOFF_REFUSAL = "Refresh deferred: provider backoff active";
 
 /** Sanitized error result wrapper shared with the command view. */
 export function errorUsage(adapter: QuotaAdapter, error: UsageError, capturedAt: number): ProviderUsage {
@@ -479,12 +480,27 @@ export class UsageMonitor {
       }
       const refusal = this.sharedRefusal(adapterId, shared, trigger);
       if (refusal !== undefined) {
-        const cached = await this.serveCached(adapterId);
         await shared?.release();
         if (this.generation === generation && !callerGaveUp) {
-          this.lastError.set(adapterId, { kind: "canceled", message: refusal });
+          // Another instance's newer result stands in for the skipped request.
+          const own = this.cache.get(adapterId);
+          const snapshot = shared?.view.usage;
+          const adopted = snapshot !== undefined
+            && (own === undefined || own.fingerprint !== fingerprint || snapshot.capturedAt > own.usage.capturedAt);
+          if (adopted) {
+            this.cache.set(adapterId, { fingerprint, usage: snapshot });
+            this.notifyLowQuota(adapter, session, fingerprint, snapshot);
+          }
+          // A coordination skip is not a failure; manual refreshes and backoff
+          // keep the error so resets still require this instance's own fresh data.
+          if (trigger === "command" || refusal === BACKOFF_REFUSAL) {
+            this.lastError.set(adapterId, { kind: "canceled", message: refusal });
+          } else if (adopted) {
+            this.lastError.delete(adapterId);
+          }
           void this.renderFooter();
         }
+        const cached = await this.serveCached(adapterId);
         return cached !== undefined
           ? cached
           : errorUsage(adapter, new UsageError("canceled", refusal), this.now());
@@ -519,19 +535,12 @@ export class UsageMonitor {
         // Awaited so the slot is free before this refresh resolves; release never throws.
         const claim = shared;
         shared = undefined;
-        await claim?.release({ lastRefreshAt: usage.capturedAt });
+        await claim?.release({ lastRefreshAt: usage.capturedAt, usage });
         if (callerGaveUp || this.generation !== generation) return usage; // obsolete
         this.backoff.delete(adapterId);
         this.lastError.delete(adapterId);
         this.cache.set(adapterId, { fingerprint, usage });
-        if (adapterId === this.activeProviderId && session.mode === "tui"
-          && lowQuotaResetAvailable(usage, this.settings.resetThresholdPercent, this.now())) {
-          const noticeKey = `${adapterId}:${fingerprint}`;
-          if (!this.resetNotices.has(noticeKey) && session.notify) {
-            const shown = session.notify(`${adapter.name}: 5-hour allowance below ${this.settings.resetThresholdPercent}%; reset available. Open /usage`);
-            if (shown !== false) this.resetNotices.add(noticeKey);
-          }
-        }
+        this.notifyLowQuota(adapter, session, fingerprint, usage);
         void this.renderFooter();
         return usage;
       } catch (error) {
@@ -571,6 +580,17 @@ export class UsageMonitor {
     }
   }
 
+  /** One non-blocking low-quota reset notice per credential and session. */
+  private notifyLowQuota(adapter: QuotaAdapter, session: MonitorSession, fingerprint: string, usage: ProviderUsage): void {
+    if (adapter.id !== this.activeProviderId || session.mode !== "tui"
+      || !lowQuotaResetAvailable(usage, this.settings.resetThresholdPercent, this.now())) return;
+    const noticeKey = `${adapter.id}:${fingerprint}`;
+    if (!this.resetNotices.has(noticeKey) && session.notify) {
+      const shown = session.notify(`${adapter.name}: 5-hour allowance below ${this.settings.resetThresholdPercent}%; reset available. Open /usage`);
+      if (shown !== false) this.resetNotices.add(noticeKey);
+    }
+  }
+
   /** Refusal message when shared state or another instance disallows a fetch. */
   private sharedRefusal(
     adapterId: string,
@@ -592,7 +612,7 @@ export class UsageMonitor {
         }
         this.backoff.set(adapterId, back);
       }
-      return "Refresh deferred: provider backoff active";
+      return BACKOFF_REFUSAL;
     }
     // Another instance is mid-refresh on this account; never double-hit.
     if (!shared.acquired) return "Refresh deferred: another session is refreshing this provider";

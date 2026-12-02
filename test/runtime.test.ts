@@ -997,7 +997,7 @@ class FakeCoordination {
     const release = (outcome?: SharedOutcome): Promise<void> => {
       this.outcomes.push(outcome);
       if (outcome?.lastRefreshAt !== undefined) {
-        this.state.set(key, { lastRefreshAt: outcome.lastRefreshAt, backoffUntil: 0, failures: 0 });
+        this.state.set(key, { lastRefreshAt: outcome.lastRefreshAt, backoffUntil: 0, failures: 0, usage: outcome.usage });
       } else if (outcome?.backoffUntil !== undefined) {
         this.state.set(key, { ...this.state.get(key), backoffUntil: outcome.backoffUntil, failures: outcome.failures });
       }
@@ -1074,6 +1074,65 @@ test("monitor: settled refresh skips when another instance captured moments ago"
     await env.monitor.onAgentSettled();
     assert.equal(env.calls.length, 1, "another session refreshed this provider seconds ago; skip");
     assert.ok(await env.monitor.serveCached("opencode-go"), "own cached data still served");
+    env.monitor.shutdown();
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("monitor: a skipped poll adopts another instance's newer snapshot without stale", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  try {
+    const shared = new FakeCoordination();
+    const env = monitorEnv({ coordination: shared });
+    env.monitor.startSession(env.session, "opencode-go");
+    await drain();
+    assert.equal(env.calls.length, 1);
+    assert.ok(shared.outcomes[0]?.usage, "successful snapshot is shared");
+
+    // Another instance refreshed 30s before our poll and saw 90% used.
+    const capturedAt = POLL_INTERVAL_MS - 30_000;
+    shared.state.set("opencode-go:key-1", {
+      lastRefreshAt: capturedAt,
+      usage: { providerId: "opencode-go", providerName: "OpenCode Go", domainLabel: "test quota", capturedAt,
+        windows: [{ label: "rolling", usedPercent: 90, resetsAt: capturedAt + 3_600_000 }] },
+    });
+    mock.timers.tick(POLL_INTERVAL_MS);
+    await drain(60);
+    assert.equal(env.calls.length, 1, "poll skipped: no duplicate request");
+    assert.equal((await env.monitor.serveCached("opencode-go"))?.windows[0]?.usedPercent, 90, "shared data adopted");
+    const footer = lastStatus(env)!.text!;
+    assert.match(footer, /10% left/);
+    assert.doesNotMatch(footer, /stale/, "a coordination skip is not a failure");
+
+    // A manual refresh refused by a busy slot still marks the data stale (resets need own data).
+    shared.acquired = false;
+    await env.monitor.refreshProvider(env.adapters[0]!);
+    await drain();
+    assert.match(lastStatus(env)!.text!, /stale/);
+    env.monitor.shutdown();
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("monitor: an older shared snapshot never replaces newer own data", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  try {
+    const shared = new FakeCoordination();
+    const env = monitorEnv({ coordination: shared });
+    env.monitor.startSession(env.session, "opencode-go");
+    await drain();
+    shared.state.set("opencode-go:key-1", {
+      lastRefreshAt: POLL_INTERVAL_MS - 30_000,
+      usage: { providerId: "opencode-go", providerName: "OpenCode Go", domainLabel: "test quota", capturedAt: -1,
+        windows: [{ label: "rolling", usedPercent: 99 }] },
+    });
+    mock.timers.tick(POLL_INTERVAL_MS);
+    await drain(60);
+    assert.equal(env.calls.length, 1);
+    assert.equal((await env.monitor.serveCached("opencode-go"))?.windows[0]?.usedPercent, 12.5, "own newer data kept");
+    assert.doesNotMatch(lastStatus(env)!.text!, /stale/);
     env.monitor.shutdown();
   } finally {
     mock.timers.reset();

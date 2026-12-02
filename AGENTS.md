@@ -57,11 +57,13 @@ and `/usage` tabs entirely, never rendered as a deferred or stale state.
 provider list and a per-provider panel (Report usage, Timed refresh, Refresh
 after turn); logic lives in `src/provider-settings-ui.ts`.
 
-Cross-instance quota refreshes coordinate through per-account timing files in
+Cross-instance quota refreshes coordinate through per-account state files in
 the agent dir (`pi-usage-state/<provider>-<hash>.json`): per provider +
-persistent-salted credential fingerprint they record only `lastRefreshAt`,
-`backoffUntil`, and failure counts — never usage data or credentials (raw keys
-and fingerprints must never appear in any persisted artifact). A matching
+persistent-salted credential fingerprint they record `lastRefreshAt`,
+`backoffUntil`, failure counts, and the last successful usage snapshot
+(quota windows and reset inventory, never errors) — never credentials (raw keys
+and fingerprints must never appear in any persisted artifact). Snapshots are
+strictly re-validated on read and dropped whole when malformed. A matching
 `.lock` file (exclusive create, owner token, 45 s staleness takeover) is held
 across the whole refresh: state is read after acquiring it and written
 (atomic rename) before releasing it, and release only removes a lock that
@@ -69,6 +71,10 @@ still carries the owner's token. Waiting claims poll up to 8 s. The lock
 serializes same-account refreshes across running
 instances; shared backoff is honored by every trigger including manual,
 auto triggers skip when any instance captured within the last 60 s, and
+a refused refresh adopts the shared snapshot when it is newer than its own
+cache. Coordination skips of automatic refreshes never mark the footer
+`stale`; manual and backoff refusals still do, so resets require the
+instance's own fresh quota. Low-quota notices may fire from adopted data;
 coordination failures degrade to per-instance behavior without blocking or
 failing a refresh. Coordination is wired only in the extension entry point,
 so tests keep the default uncoordinated monitor.
